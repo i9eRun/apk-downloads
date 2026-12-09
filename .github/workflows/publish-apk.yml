@@ -1,0 +1,101 @@
+name: Publish APK to release draft
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag, for example personal-reader-v1.1.0
+        required: true
+        type: string
+      archive_url:
+        description: Temporary HTTPS download link for the GitHub Actions APK artifact
+        required: true
+        type: string
+      apk_sha256:
+        description: Expected SHA-256 of the APK inside the ZIP
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify APK and publish the selected draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import urllib.parse
+          import zipfile
+
+          event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          values = event["inputs"]
+          tag = values["tag"]
+          expected = values["apk_sha256"].lower()
+          url = values["archive_url"]
+          location = urllib.parse.urlsplit(url)
+          # Limit downloads to the GitHub Actions Azure artifact storage endpoint.
+          if (location.scheme != "https" or
+              not re.fullmatch(r"productionresultssa[0-9]+\.blob\.core\.windows\.net", location.netloc) or
+              not location.path.startswith("/actions-results/") or not location.query):
+              raise SystemExit("Use the temporary GitHub Actions artifact download URL.")
+          if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*-v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              raise SystemExit("Use a release tag in the app-name-v0.0.0 format.")
+          if not re.fullmatch(r"[a-f0-9]{64}", expected):
+              raise SystemExit("Enter a 64-character APK SHA-256.")
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          listing = subprocess.check_output(
+              ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"])
+          drafts = [r for page in json.loads(listing) for r in page if r["draft"] and r["tag_name"] == tag]
+          if len(drafts) != 1 or drafts[0]["assets"]:
+              raise SystemExit("Select a unique release draft without attached binary files.")
+          release = drafts[0]
+
+          download = subprocess.run([
+              "curl", "--fail", "--silent", "--proto", "=https", "--max-time", "240",
+              "--max-filesize", "524288000", "--output", "build-artifact.zip", url
+          ], check=False)
+          if download.returncode:
+              raise SystemExit("Artifact could not be downloaded. Use a fresh temporary link.")
+
+          path = pathlib.Path(f"{tag}.apk")
+          digest = hashlib.sha256()
+          with zipfile.ZipFile("build-artifact.zip") as archive:
+              entries = [item for item in archive.infolist() if not item.is_dir() and item.filename.endswith(".apk")]
+              if len(entries) != 1 or not 0 < entries[0].file_size <= 500 * 1024 * 1024:
+                  raise SystemExit("Expected one APK within the artifact archive.")
+              with archive.open(entries[0]) as apk, path.open("wb") as output:
+                  while block := apk.read(1024 * 1024):
+                      output.write(block)
+                      digest.update(block)
+          if digest.hexdigest() != expected:
+              raise SystemExit("APK SHA-256 does not match.")
+
+          upload = release["upload_url"].split("{", 1)[0]
+          url = upload + "?" + urllib.parse.urlencode({"name": path.name})
+          # Send only the verified APK. The release remains a draft if the upload fails.
+          attached = subprocess.check_output([
+              "curl", "--fail", "--silent", "--show-error",
+              "-H", "Authorization: Bearer " + os.environ["GH_TOKEN"],
+              "-H", "Content-Type: application/vnd.android.package-archive",
+              "--data-binary", "@" + str(path), url
+          ])
+          asset = json.loads(attached)
+          if asset.get("name") != path.name or asset.get("digest") != "sha256:" + expected:
+              raise SystemExit("GitHub asset name or SHA-256 could not be verified.")
+          subprocess.run([
+              "gh", "api", "--method", "PATCH", f"repos/{repo}/releases/{release['id']}",
+              "-F", "draft=false", "--jq", ".html_url"
+          ], check=True)
+          PY
