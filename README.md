@@ -16,3 +16,7 @@
 4. 게시한 뒤 APK 링크의 다운로드를 확인하고 위 목록의 해당 앱 항목을 갱신합니다.
 
 예를 들어 내 서재 1.1.0은 `personal-reader-v1.1.0` 태그와 `personal-reader-v1.1.0.apk` 파일을 사용합니다.
+
+### GitHub Actions에서 게시
+
+릴리스 초안에 파일을 직접 첨부하기 어려우면 [APK 배포 워크플로](https://github.com/i9eRun/apk-downloads/actions/workflows/publish-apk.yml)를 실행합니다. 비어 있는 초안의 태그, 빌드 아티팩트의 유효한 임시 다운로드 URL, APK의 SHA-256을 입력합니다. 해시가 일치하면 APK를 첨부하고 초안을 게시합니다.
